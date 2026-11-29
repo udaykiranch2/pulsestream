@@ -16,6 +16,7 @@
         <module>ingestion-api</module>
         <module>stream-jobs</module>
         <module>archive-consumer</module>
+        <module>analytics-api</module>
         <module>alert-consumer</module>
     </modules>
 
