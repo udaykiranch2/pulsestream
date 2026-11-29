@@ -1,0 +1,248 @@
+name: pulsestream
+
+x-clickhouse: &clickhouse
+  PULSE_CLICKHOUSE: http://clickhouse:8123
+  PULSE_CLICKHOUSE_USER: pulse
+  PULSE_CLICKHOUSE_PASSWORD: ${PULSE_CLICKHOUSE_PASSWORD:?Run a start-local script first}
+
+x-kafka: &kafka
+  PULSE_KAFKA: kafka:9092
+  PULSE_REGISTRY: http://registry:8081
+
+x-storage: &storage
+  PULSE_S3_URL: http://object-storage:8333
+  PULSE_S3_BUCKET: pulsestream
+  PULSE_S3_ACCESS_KEY: pulse-local
+  PULSE_S3_SECRET_KEY: ${PULSE_S3_SECRET_KEY:?Run a start-local script first}
+
+x-flink: &flink
+  <<: [*kafka, *clickhouse]
+  PULSE_PARALLELISM: ${PULSE_PARALLELISM:-2}
+  PULSE_WATERMARK_SECONDS: ${PULSE_WATERMARK_SECONDS:-5}
+  PULSE_IDLE_SECONDS: ${PULSE_IDLE_SECONDS:-4}
+  PULSE_DEDUP_MINUTES: ${PULSE_DEDUP_MINUTES:-10}
+  PULSE_ALERT_MIN_SAMPLES: ${PULSE_ALERT_MIN_SAMPLES:-5}
+  PULSE_ALERT_ERROR_PERCENT: ${PULSE_ALERT_ERROR_PERCENT:-30}
+  FLINK_PROPERTIES: |
+    jobmanager.rpc.address: flink-jobmanager
+    jobmanager.memory.process.size: 1024m
+    taskmanager.memory.process.size: 1536m
+    taskmanager.numberOfTaskSlots: ${PULSE_TASK_SLOTS:-4}
+    restart-strategy.type: fixed-delay
+    restart-strategy.fixed-delay.attempts: 20
+    restart-strategy.fixed-delay.delay: 3s
+    metrics.reporter.prom.factory.class: org.apache.flink.metrics.prometheus.PrometheusReporterFactory
+    metrics.reporter.prom.port: 9249
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    ports: ["127.0.0.1:19092:19092"]
+    environment:
+      CLUSTER_ID: J17XD5rHQJ-7x1lzT0doyQ
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 100
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 8s
+      retries: 20
+
+  kafka-topics:
+    image: apache/kafka:3.9.1
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "/setup/create-topics.sh"]
+    volumes: ["./infrastructure/create-topics.sh:/setup/create-topics.sh:ro"]
+
+  registry:
+    image: confluentinc/cp-schema-registry:7.9.9
+    depends_on:
+      kafka: { condition: service_healthy }
+    ports: ["127.0.0.1:8086:8081"]
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+      SCHEMA_REGISTRY_HEAP_OPTS: -Xms128m -Xmx384m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/subjects"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8.5.17
+    ports: ["127.0.0.1:8126:8123"]
+    environment:
+      CLICKHOUSE_USER: pulse
+      CLICKHOUSE_PASSWORD: ${PULSE_CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", 'clickhouse-client --user "$${CLICKHOUSE_USER}" --password "$${CLICKHOUSE_PASSWORD}" --query "SELECT 1"']
+      interval: 5s
+      timeout: 6s
+      retries: 30
+
+  clickhouse-schema:
+    image: clickhouse/clickhouse-server:25.8.5.17
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    environment: *clickhouse
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - 'exec clickhouse-client --host clickhouse --user "$$PULSE_CLICKHOUSE_USER" --password "$$PULSE_CLICKHOUSE_PASSWORD" --multiquery < /setup/clickhouse.sql'
+    volumes: ["./infrastructure/clickhouse.sql:/setup/clickhouse.sql:ro"]
+
+  object-storage:
+    image: ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    environment:
+      AWS_ACCESS_KEY_ID: pulse-local
+      AWS_SECRET_ACCESS_KEY: ${PULSE_S3_SECRET_KEY}
+      S3_BUCKET: pulsestream
+    ports: ["127.0.0.1:9004:8333"]
+    volumes: [seaweedfs-data:/data]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8333/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  ingestion:
+    image: pulsestream-apps:local
+    pull_policy: never
+    build: { context: ., dockerfile: infrastructure/Dockerfile, target: services }
+    command: ["/app/ingestion.jar"]
+    ports: ["127.0.0.1:8091:8080"]
+    environment:
+      <<: *kafka
+      PULSE_MAX_AGE_DAYS: ${PULSE_MAX_AGE_DAYS:-7}
+    depends_on:
+      kafka-topics: { condition: service_completed_successfully }
+      registry: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: on-failure
+
+  analytics:
+    image: pulsestream-apps:local
+    pull_policy: never
+    command: ["/app/analytics.jar"]
+    ports: ["127.0.0.1:8092:8080"]
+    environment: *clickhouse
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      clickhouse-schema: { condition: service_completed_successfully }
+      flink-submit: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: on-failure
+
+  archive:
+    image: pulsestream-apps:local
+    pull_policy: never
+    command: ["/app/archive.jar"]
+    environment:
+      <<: [*kafka, *storage]
+      PULSE_ARCHIVE_GROUP: pulse-archive-seaweedfs
+      PULSE_REPLAY_MAX_EVENTS: ${PULSE_REPLAY_MAX_EVENTS:-1000000}
+    depends_on:
+      kafka-topics: { condition: service_completed_successfully }
+      object-storage: { condition: service_healthy }
+    restart: on-failure
+
+  alerts:
+    image: pulsestream-apps:local
+    pull_policy: never
+    command: ["/app/alerts.jar"]
+    environment:
+      <<: [*kafka, *clickhouse]
+    depends_on:
+      kafka-topics: { condition: service_completed_successfully }
+      clickhouse-schema: { condition: service_completed_successfully }
+    restart: on-failure
+
+  flink-jobmanager:
+    image: pulsestream-flink:local
+    pull_policy: never
+    build: { context: ., dockerfile: infrastructure/Dockerfile, target: flink }
+    command: ["jobmanager"]
+    ports: ["127.0.0.1:8087:8081"]
+    environment: *flink
+    volumes: [flink-state:/state]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/overview"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: on-failure
+
+  flink-taskmanager:
+    image: pulsestream-flink:local
+    pull_policy: never
+    command: ["taskmanager"]
+    environment: *flink
+    volumes: [flink-state:/state]
+    depends_on:
+      flink-jobmanager: { condition: service_healthy }
+    restart: on-failure
+
+  flink-submit:
+    image: pulsestream-flink:local
+    pull_policy: never
+    entrypoint: ["/bin/bash", "/app/submit-live.sh"]
+    environment: *flink
+    volumes: [flink-state:/state]
+    depends_on:
+      flink-jobmanager: { condition: service_healthy }
+      flink-taskmanager: { condition: service_started }
+      ingestion: { condition: service_healthy }
+      clickhouse-schema: { condition: service_completed_successfully }
+
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    profiles: [observability]
+    ports: ["127.0.0.1:9095:9090"]
+    volumes: ["./infrastructure/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+
+  grafana:
+    image: grafana/grafana:12.2.1
+    profiles: [observability]
+    ports: ["127.0.0.1:3005:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${PULSE_GRAFANA_PASSWORD:?Run a start-local script first}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/pulsestream.json:/dashboards/pulsestream.json:ro
+    depends_on: [prometheus]
+
+volumes:
+  kafka-data:
+  clickhouse-data:
+  seaweedfs-data:
+  flink-state:
+  grafana-data:
