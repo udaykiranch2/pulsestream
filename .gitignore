@@ -1,0 +1,12 @@
+target/
+.idea/
+.classpath
+.project
+.settings/
+.factorypath
+.local/
+.env
+node_modules/
+dist/
+__pycache__/
+*.pyc
